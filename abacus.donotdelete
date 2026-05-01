@@ -1,0 +1,524 @@
+#!/usr/bin/env python3
+"""
+Portfolio Price Buckets — Weekly Analysis
+==========================================
+Reads an Excel file with portfolio holdings and generates a formatted workbook
+with three analysis tabs:
+  1. Price Bucket Summary   — 5-pt buckets, collapsible groups, sorted high→low
+  2. Top & Bottom 10 Movers — Biggest W/W gainers and decliners
+  3. Bucket Crossers        — Credits that moved between buckets W/W
+
+Usage:
+    python3 build_price_buckets.py --input FILE.xlsx [options]
+
+See SKILL.md for full argument reference.
+"""
+
+import argparse
+import os
+import sys
+from datetime import datetime, timedelta
+
+import pandas as pd
+import numpy as np
+import xlsxwriter
+from openpyxl import load_workbook
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  CLI ARGUMENTS
+# ═══════════════════════════════════════════════════════════════════════════════
+def parse_args():
+    p = argparse.ArgumentParser(description="Generate price bucket analysis workbook")
+    p.add_argument("--input", required=True, help="Input Excel file path")
+    p.add_argument("--output", default=None, help="Output Excel file path (default: <input>_buckets.xlsx)")
+    p.add_argument("--sheet", default="PCM", help="Data sheet name (default: PCM)")
+    p.add_argument("--current-date", default=None, help="Current week date label (default: today)")
+    p.add_argument("--prior-date", default=None, help="Prior week date label (default: 7 days ago)")
+    p.add_argument("--data-start-row", type=int, default=3, help="First data row, 1-indexed (default: 3)")
+    p.add_argument("--col-borrower", type=int, default=0, help="Column index for Borrower (default: 0)")
+    p.add_argument("--col-bid", type=int, default=7, help="Column index for Current Bid (default: 7)")
+    p.add_argument("--col-ww", type=int, default=8, help="Column index for W/W Change (default: 8)")
+    p.add_argument("--col-mv", type=int, default=9, help="Column index for Market Value (default: 9)")
+    p.add_argument("--col-seniority", type=int, default=17, help="Column index for Seniority (default: 17)")
+    p.add_argument("--col-maturity", type=int, default=18, help="Column index for Maturity (default: 18)")
+    return p.parse_args()
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  DATA LOADING
+# ═══════════════════════════════════════════════════════════════════════════════
+def load_data(filepath, sheet_name, start_row, col_map):
+    """Load portfolio data from Excel using openpyxl (data_only=True)."""
+    wb = load_workbook(filepath, data_only=True)
+
+    # Try exact sheet name, then case-insensitive match
+    ws = None
+    if sheet_name in wb.sheetnames:
+        ws = wb[sheet_name]
+    else:
+        for name in wb.sheetnames:
+            if name.lower() == sheet_name.lower():
+                ws = wb[name]
+                break
+    if ws is None:
+        # Fall back to the first sheet
+        ws = wb[wb.sheetnames[0]]
+        print(f"  ⚠  Sheet '{sheet_name}' not found — using '{ws.title}'")
+
+    rows = []
+    for row in ws.iter_rows(min_row=start_row, max_row=ws.max_row, values_only=True):
+        borrower = row[col_map["borrower"]]
+        bid = row[col_map["bid"]]
+        ww = row[col_map["ww"]]
+        mv = row[col_map["mv"]]
+        seniority = row[col_map["seniority"]] if col_map["seniority"] < len(row) else ""
+        maturity = row[col_map["maturity"]] if col_map["maturity"] < len(row) else None
+
+        if borrower is None:
+            continue
+
+        bid_v = _safe_float(bid)
+        ww_v = _safe_float(ww)
+
+        mat_yr = None
+        if isinstance(maturity, datetime):
+            mat_yr = maturity.year
+        elif isinstance(maturity, (int, float)) and maturity > 1900:
+            mat_yr = int(maturity)
+
+        rows.append(dict(
+            Borrower=borrower.strip() if isinstance(borrower, str) else str(borrower),
+            Bid=bid_v,
+            WW=ww_v,
+            MV_mm=(mv or 0) / 1_000_000 if isinstance(mv, (int, float)) else 0.0,
+            Seniority=seniority or "",
+            MatYear=mat_yr,
+        ))
+
+    wb.close()
+
+    df = pd.DataFrame(rows)
+    df = df[df["Bid"].notna()].copy()
+    df["WW"] = df["WW"].fillna(0)
+    return df
+
+
+def _safe_float(val):
+    if val is None or val in ("#VALUE!", "#N/A", "#REF!", ""):
+        return None
+    try:
+        return float(val)
+    except (ValueError, TypeError):
+        return None
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  TRANCHE + BUCKET LOGIC
+# ═══════════════════════════════════════════════════════════════════════════════
+def add_tranche_label(df):
+    """Create a short tranche label like '1L 2028s' from Seniority + MatYear."""
+    def _label(r):
+        s = str(r["Seniority"])
+        y = r["MatYear"]
+        if "First" in s or "1st" in s:
+            pfx = "1L"
+        elif "Second" in s or "2nd" in s:
+            pfx = "2L"
+        elif "Bond" in s or "Unsecured" in s:
+            pfx = "Bond"
+        else:
+            pfx = s[:3] if len(s) >= 3 else s
+        sfx = f"{y}s" if y else "??s"
+        return f"{pfx} {sfx}"
+
+    df["Tranche"] = df.apply(_label, axis=1)
+    return df
+
+
+def bucket_key(bid):
+    """Return (sort_key, label) for a 5-pt price bucket."""
+    if bid >= 100:
+        return (100, "100+")
+    lo = int(bid // 5) * 5
+    return (lo, f"{lo}-{lo+5}")
+
+
+def add_bucket_columns(df):
+    """Add current and prior-week bucket columns."""
+    df[["BktSort", "BktLabel"]] = pd.DataFrame(
+        df["Bid"].map(bucket_key).tolist(), index=df.index
+    )
+    df["PriorBid"] = df["Bid"] - df["WW"]
+    df[["PriorBktSort", "PriorBktLabel"]] = pd.DataFrame(
+        df["PriorBid"].map(bucket_key).tolist(), index=df.index
+    )
+    df["BktChanged"] = df["BktSort"] != df["PriorBktSort"]
+    return df
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  COLOUR + FORMAT HELPERS
+# ═══════════════════════════════════════════════════════════════════════════════
+NAVY = "#1F4E79"; BLUE = "#2E75B6"; LBLUE = "#5BA3DB"
+GREEN = "#70AD47"; ORNGE = "#ED7D31"; DORNGE = "#C55A11"
+RED = "#C00000"; DRED = "#7B0000"
+DGREE = "#375623"; DRED2 = "#843C0C"
+LGREE = "#C6EFCE"; LRED = "#FFC7CE"
+EGREE = "#E2EFDA"; XGREE = "#EEF8EE"
+ERED = "#FCE4D6"; XRED = "#FDF1EC"
+WHITE = "#FFFFFF"; LGRAY = "#F4F7FB"; TITBG = "#EFF4FB"
+COLHDR = "#D6E4F7"
+
+
+def bkt_color(s):
+    if s >= 100: return NAVY
+    if s >= 95:  return BLUE
+    if s >= 90:  return LBLUE
+    if s >= 85:  return GREEN
+    if s >= 80:  return ORNGE
+    if s >= 70:  return DORNGE
+    if s >= 60:  return RED
+    return DRED
+
+
+def fmt(wb, **kw):
+    defaults = {
+        "font_name": "Calibri", "font_size": 9,
+        "border": 1, "border_color": "#C0C0C0", "valign": "vcenter",
+    }
+    defaults.update(kw)
+    return wb.add_format(defaults)
+
+
+def bkt_hdr_fmt(wb, bg):
+    return fmt(wb, bold=True, font_size=11, font_color=WHITE,
+               bg_color=bg, border=2, border_color="#808080",
+               align="left", indent=1)
+
+
+def data_fmt(wb, bg, align="left", bold=False, num_fmt=None, font_color="#000000"):
+    kw = dict(bg_color=bg, border=1, border_color="#C0C0C0",
+              align=align, valign="vcenter", bold=bold, font_color=font_color)
+    if num_fmt:
+        kw["num_format"] = num_fmt
+    return fmt(wb, **kw)
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  WORKBOOK BUILDER
+# ═══════════════════════════════════════════════════════════════════════════════
+def build_workbook(df, output_path, current_date_str, prior_date_str):
+    """Build the 3-tab analysis workbook using xlsxwriter."""
+    wb = xlsxwriter.Workbook(output_path, {"strings_to_numbers": False})
+
+    # ── Shared formats ────────────────────────────────────────────────────
+    F_TITLE = fmt(wb, font_size=13, bold=True, font_color=NAVY,
+                  bg_color=TITBG, border=0, align="left", indent=1)
+    F_SUB = fmt(wb, font_size=8, italic=True, font_color="#555555",
+                bg_color=TITBG, border=0, align="left", indent=1)
+    F_COLHD = fmt(wb, bold=True, font_color=NAVY, bg_color=COLHDR,
+                  border=1, border_color="#C0C0C0", align="left", indent=1)
+    F_COLHD_C = fmt(wb, bold=True, font_color=NAVY, bg_color=COLHDR,
+                    border=1, border_color="#C0C0C0", align="center")
+    F_COLHD_R = fmt(wb, bold=True, font_color=NAVY, bg_color=COLHDR,
+                    border=1, border_color="#C0C0C0", align="right")
+
+    # ═════════════════════════════════════════════════════════════════════
+    #  TAB 1 — PRICE BUCKET SUMMARY
+    # ═════════════════════════════════════════════════════════════════════
+    ws1 = wb.add_worksheet("Price Bucket Summary")
+    ws1.hide_gridlines(2)
+    ws1.set_column("A:A", 30); ws1.set_column("B:B", 11)
+    ws1.set_column("C:C", 14); ws1.set_column("D:D", 12)
+    ws1.set_column("E:E", 14)
+
+    # Title
+    ws1.set_row(0, 26)
+    ws1.merge_range("A1:E1",
+        "Holdings by Price Bucket  \u2014  Weekly Meeting Summary", F_TITLE)
+    ws1.set_row(1, 13)
+    ws1.merge_range("A2:E2",
+        f"{current_date_str}   |   Bucketed by Current Bid in 5-pt increments "
+        f"(100+ = par-plus)   |   W/W Change = price pts vs. {prior_date_str}   |   "
+        "Green = up, Red = down", F_SUB)
+    ws1.set_row(2, 5)
+
+    # Sort and iterate buckets
+    df_s = df.sort_values(["BktSort", "Bid"], ascending=[False, False])
+    bkts = (df_s[["BktSort", "BktLabel"]].drop_duplicates()
+              .sort_values("BktSort", ascending=False).reset_index(drop=True))
+
+    ROW = 3
+    ww_rows_start = None; ww_rows_end = None
+
+    for _, bm in bkts.iterrows():
+        bsort, blabel = bm["BktSort"], bm["BktLabel"]
+        bdata = df_s[df_s["BktSort"] == bsort]
+        n = len(bdata)
+
+        # Bucket header
+        ws1.set_row(ROW, 20)
+        BF = bkt_hdr_fmt(wb, bkt_color(bsort))
+        ws1.merge_range(ROW, 0, ROW, 4,
+            f"  {blabel}   ({n} tranche{'s' if n != 1 else ''})", BF)
+        ROW += 1
+
+        # Column headers
+        ws1.set_row(ROW, 15)
+        ws1.write(ROW, 0, "Borrower Name",    F_COLHD)
+        ws1.write(ROW, 1, "Tranche",          F_COLHD_C)
+        ws1.write(ROW, 2, "Holdings ($MM)",   F_COLHD_R)
+        ws1.write(ROW, 3, "Current Bid",      F_COLHD_C)
+        ws1.write(ROW, 4, "W/W Change (pts)", F_COLHD_C)
+        ROW += 1
+
+        # Data rows
+        alt = False
+        for _, dr in bdata.iterrows():
+            bg = LGRAY if alt else WHITE
+            ws1.set_row(ROW, 14)
+            ws1.write(ROW, 0, dr["Borrower"],             data_fmt(wb, bg, "left"))
+            ws1.write(ROW, 1, dr["Tranche"],              data_fmt(wb, bg, "center"))
+            ws1.write(ROW, 2, round(dr["MV_mm"], 2),      data_fmt(wb, bg, "right", num_fmt="#,##0.00"))
+            ws1.write(ROW, 3, round(float(dr["Bid"]), 3), data_fmt(wb, bg, "center", num_fmt="0.000"))
+            ww = round(float(dr["WW"]), 3)
+            ws1.write(ROW, 4, ww,                         data_fmt(wb, bg, "center", num_fmt="+0.000;-0.000;0.000"))
+            if ww_rows_start is None:
+                ww_rows_start = ROW
+            ww_rows_end = ROW
+            ROW += 1
+            alt = not alt
+
+        # Gap row
+        ws1.set_row(ROW, 5)
+        ROW += 1
+
+    # 3-colour conditional format on W/W column
+    if ww_rows_start is not None:
+        ws1.conditional_format(ww_rows_start, 4, ww_rows_end, 4, {
+            "type": "3_color_scale",
+            "min_color": "#F8696B",
+            "mid_type": "num", "mid_value": 0, "mid_color": "#FFFFFF",
+            "max_color": "#63BE7B",
+        })
+
+    ws1.freeze_panes(3, 0)
+    print(f"  Tab 1: {len(df)} tranches, {len(bkts)} buckets, last row {ROW}")
+
+    # ═════════════════════════════════════════════════════════════════════
+    #  TAB 2 — TOP & BOTTOM 10 MOVERS
+    # ═════════════════════════════════════════════════════════════════════
+    ws2 = wb.add_worksheet("Top & Bottom 10")
+    ws2.hide_gridlines(2)
+    ws2.set_column("A:A", 30); ws2.set_column("B:B", 11)
+    ws2.set_column("C:C", 14); ws2.set_column("D:D", 12)
+    ws2.set_column("E:E", 14)
+
+    top10 = df.nlargest(10, "WW").reset_index(drop=True)
+    bot10 = df.nsmallest(10, "WW").reset_index(drop=True)
+
+    ws2.set_row(0, 26)
+    ws2.merge_range("A1:E1",
+        f"Top & Bottom 10 W/W Movers  \u2014  Week Ending {current_date_str}", F_TITLE)
+    ws2.set_row(1, 13)
+    ws2.merge_range("A2:E2",
+        f"W/W Change = current bid vs. {prior_date_str}   |   "
+        "Individual tranches   |   Sorted by magnitude", F_SUB)
+    ws2.set_row(2, 8)
+
+    R2 = 3
+
+    def write_mover_section(ws, R, data, is_top):
+        DARK = DGREE if is_top else DRED2
+        LIGHT = LGREE if is_top else LRED
+        WW_C = DGREE if is_top else DRED2
+        ALTS = (EGREE, XGREE) if is_top else (ERED, XRED)
+        ARROW = ("\u25b2  TOP 10 GAINERS  \u2014  Largest W/W Price Increases" if is_top
+                 else "\u25bc  BOTTOM 10 DECLINERS  \u2014  Largest W/W Price Decreases")
+
+        BHF = fmt(wb, bold=True, font_size=11, font_color=WHITE,
+                  bg_color=DARK, border=2, border_color="#808080",
+                  align="left", indent=1)
+        CHF = fmt(wb, bold=True, font_color=WW_C, bg_color=LIGHT,
+                  border=1, border_color="#C0C0C0", align="left", indent=1)
+        CHF_C = fmt(wb, bold=True, font_color=WW_C, bg_color=LIGHT,
+                    border=1, border_color="#C0C0C0", align="center")
+        CHF_R = fmt(wb, bold=True, font_color=WW_C, bg_color=LIGHT,
+                    border=1, border_color="#C0C0C0", align="right")
+
+        ws.set_row(R, 22)
+        ws.merge_range(R, 0, R, 4, f"  {ARROW}", BHF)
+        R += 1
+
+        ws.set_row(R, 15)
+        ws.write(R, 0, "Borrower Name",    CHF)
+        ws.write(R, 1, "Tranche",          CHF_C)
+        ws.write(R, 2, "Holdings ($MM)",   CHF_R)
+        ws.write(R, 3, "Current Bid",      CHF_C)
+        ws.write(R, 4, "W/W Change (pts)", CHF_C)
+        R += 1
+
+        for rank, (_, dr) in enumerate(data.iterrows(), 1):
+            bg = ALTS[rank % 2]
+            ws.set_row(R, 15)
+            ws.write(R, 0, f"#{rank}  {dr['Borrower']}",  data_fmt(wb, bg, "left", bold=True))
+            ws.write(R, 1, dr["Tranche"],                  data_fmt(wb, bg, "center"))
+            ws.write(R, 2, round(dr["MV_mm"], 2),          data_fmt(wb, bg, "right", num_fmt="#,##0.00"))
+            ws.write(R, 3, round(float(dr["Bid"]), 3),     data_fmt(wb, bg, "center", num_fmt="0.000"))
+            ww = round(float(dr["WW"]), 3)
+            ws.write(R, 4, ww, data_fmt(wb, bg, "center", bold=True,
+                                        font_color=WW_C, num_fmt="+0.000;-0.000;0.000"))
+            R += 1
+
+        ws.set_row(R, 10)
+        R += 1
+        return R
+
+    R2 = write_mover_section(ws2, R2, top10, is_top=True)
+    R2 = write_mover_section(ws2, R2, bot10, is_top=False)
+    print(f"  Tab 2: top 10 + bottom 10, last row {R2}")
+
+    # ═════════════════════════════════════════════════════════════════════
+    #  TAB 3 — BUCKET CROSSERS
+    # ═════════════════════════════════════════════════════════════════════
+    ws3 = wb.add_worksheet("Bucket Crossers")
+    ws3.hide_gridlines(2)
+    ws3.set_column("A:A", 30); ws3.set_column("B:B", 11)
+    ws3.set_column("C:C", 13); ws3.set_column("D:D", 14)
+    ws3.set_column("E:E", 13); ws3.set_column("F:F", 12)
+    ws3.set_column("G:G", 14)
+    NCOLS3 = 7
+
+    crossers = df[df["BktChanged"]].copy()
+    crossers["AbsWW"] = crossers["WW"].abs()
+    crossers = crossers.sort_values("AbsWW", ascending=False).reset_index(drop=True)
+    up_cr = crossers[crossers["WW"] > 0].reset_index(drop=True)
+    down_cr = crossers[crossers["WW"] < 0].reset_index(drop=True)
+
+    ws3.set_row(0, 26)
+    ws3.merge_range("A1:G1",
+        "Bucket Crossers  \u2014  Credits That Changed Price Buckets W/W", F_TITLE)
+    ws3.set_row(1, 13)
+    ws3.merge_range("A2:G2",
+        f"Prior Week: {prior_date_str}  \u2192  Current: {current_date_str}   |   "
+        f"{len(crossers)} total: {len(up_cr)} moved UP \u25b2,  {len(down_cr)} moved DOWN \u25bc   |   "
+        "Prior bucket = Current Bid \u2212 W/W Change, bucketed in 5-pt increments", F_SUB)
+    ws3.set_row(2, 8)
+
+    R3 = 3
+    C3L = ["Borrower Name", "Tranche", "Holdings ($MM)",
+           "Prior Wk Bucket", "Current Bucket", "Current Bid", "W/W Change (pts)"]
+
+    def write_crosser_section(ws, R, data, is_up):
+        DARK = DGREE if is_up else DRED2
+        LIGHT = LGREE if is_up else LRED
+        WW_C = DGREE if is_up else DRED2
+        ALTS = (EGREE, XGREE) if is_up else (ERED, XRED)
+        ARROW = ("\u25b2  MOVED UP \u2014 Crossed into a Higher Bucket" if is_up
+                 else "\u25bc  MOVED DOWN \u2014 Crossed into a Lower Bucket")
+
+        BHF = fmt(wb, bold=True, font_size=11, font_color=WHITE,
+                  bg_color=DARK, border=2, border_color="#808080",
+                  align="left", indent=1)
+        CHF = fmt(wb, bold=True, font_color=WW_C, bg_color=LIGHT,
+                  border=1, border_color="#C0C0C0", align="left", indent=1)
+        CHF_C = fmt(wb, bold=True, font_color=WW_C, bg_color=LIGHT,
+                    border=1, border_color="#C0C0C0", align="center")
+        CHF_R = fmt(wb, bold=True, font_color=WW_C, bg_color=LIGHT,
+                    border=1, border_color="#C0C0C0", align="right")
+
+        ws.set_row(R, 22)
+        ws.merge_range(R, 0, R, NCOLS3 - 1,
+            f"  {ARROW}  ({len(data)} credit{'s' if len(data) != 1 else ''})", BHF)
+        R += 1
+
+        ws.set_row(R, 15)
+        ws.write(R, 0, C3L[0], CHF);   ws.write(R, 1, C3L[1], CHF_C)
+        ws.write(R, 2, C3L[2], CHF_R); ws.write(R, 3, C3L[3], CHF_C)
+        ws.write(R, 4, C3L[4], CHF_C); ws.write(R, 5, C3L[5], CHF_C)
+        ws.write(R, 6, C3L[6], CHF_C)
+        R += 1
+
+        for i, (_, dr) in enumerate(data.iterrows()):
+            bg = ALTS[i % 2]
+            ws.set_row(R, 14)
+            ws.write(R, 0, dr["Borrower"],              data_fmt(wb, bg, "left", bold=True))
+            ws.write(R, 1, dr["Tranche"],               data_fmt(wb, bg, "center"))
+            ws.write(R, 2, round(dr["MV_mm"], 2),       data_fmt(wb, bg, "right", num_fmt="#,##0.00"))
+            ws.write(R, 3, dr["PriorBktLabel"],         data_fmt(wb, bg, "center"))
+            ws.write(R, 4, dr["BktLabel"],              data_fmt(wb, bg, "center", bold=True))
+            ws.write(R, 5, round(float(dr["Bid"]), 3),  data_fmt(wb, bg, "center", num_fmt="0.000"))
+            ww = round(float(dr["WW"]), 3)
+            ws.write(R, 6, ww, data_fmt(wb, bg, "center", bold=True,
+                                        font_color=WW_C, num_fmt="+0.000;-0.000;0.000"))
+            R += 1
+
+        ws.set_row(R, 8)
+        R += 1
+        return R
+
+    if len(up_cr) > 0:
+        R3 = write_crosser_section(ws3, R3, up_cr, is_up=True)
+    if len(down_cr) > 0:
+        R3 = write_crosser_section(ws3, R3, down_cr, is_up=False)
+
+    if len(crossers) == 0:
+        ws3.write(R3, 0, "No bucket crossers this week.", F_SUB)
+
+    print(f"  Tab 3: {len(crossers)} crossers, last row {R3}")
+
+    wb.close()
+    print(f"\n\u2705  Saved to {output_path}")
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  MAIN
+# ═══════════════════════════════════════════════════════════════════════════════
+def main():
+    args = parse_args()
+
+    # Resolve dates
+    today = datetime.now()
+    current_date_str = args.current_date or today.strftime("%B %d, %Y")
+    prior_date_str = args.prior_date or (today - timedelta(days=7)).strftime("%B %d, %Y")
+
+    # Resolve output path
+    if args.output:
+        output_path = args.output
+    else:
+        base, ext = os.path.splitext(args.input)
+        output_path = f"{base}_buckets{ext}"
+
+    # Column mapping
+    col_map = {
+        "borrower": args.col_borrower,
+        "bid": args.col_bid,
+        "ww": args.col_ww,
+        "mv": args.col_mv,
+        "seniority": args.col_seniority,
+        "maturity": args.col_maturity,
+    }
+
+    print(f"  Input:  {args.input}")
+    print(f"  Output: {output_path}")
+    print(f"  Sheet:  {args.sheet}")
+    print(f"  Dates:  {current_date_str} (current)  /  {prior_date_str} (prior)")
+    print()
+
+    # Load
+    df = load_data(args.input, args.sheet, args.data_start_row, col_map)
+    print(f"  Loaded {len(df)} rows with valid Bid prices")
+
+    # Enrich
+    df = add_tranche_label(df)
+    df = add_bucket_columns(df)
+    print(f"  Buckets: {df['BktLabel'].nunique()} unique  |  "
+          f"Crossers: {df['BktChanged'].sum()}")
+
+    # Build
+    build_workbook(df, output_path, current_date_str, prior_date_str)
+
+
+if __name__ == "__main__":
+    main()
